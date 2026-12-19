@@ -137,6 +137,229 @@ struct join_thread
 
 };
 
+//? Zero-dependency reader for Bellatrix's live Android telemetry bridge
+//? (`/run/user/0/bellatrix/sysinfo.json`), providing DevCheck-level SoC,
+//? thermal, battery, network and GPU metrics when running inside Bellatrix.
+namespace Bellatrix {
+	struct thermal_zone {
+		string type;
+		double temp = 0.0;
+	};
+
+	struct net_iface {
+		string name;
+		uint64_t rx_bytes = 0;
+		uint64_t tx_bytes = 0;
+		bool up = false;
+	};
+
+	struct bat_info {
+		int percent = -1;
+		float watts = -1.0f;
+		long seconds = -1;
+		string status = "unknown";
+	};
+
+	struct gpu_sample {
+		string model;
+		std::optional<double> busy;
+		std::optional<unsigned int> freq_mhz;
+		std::optional<double> temp;
+	};
+
+	static string sysinfo_path() {
+		if (const char* env = std::getenv("BELLATRIX_SYSINFO"); env != nullptr and *env != '\0')
+			return env;
+		return "/run/user/0/bellatrix/sysinfo.json";
+	}
+
+	static const string& snapshot() {
+		static string cached;
+		static long long last_read_us = 0;
+		const long long now_us = get_monotonicTimeUSec();
+		if (last_read_us == 0 or (now_us - last_read_us) >= 500'000) {
+			last_read_us = now_us;
+			const string p = sysinfo_path();
+			std::ifstream in(p);
+			if (in.good()) {
+				cached.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+			} else {
+				cached.clear();
+			}
+		}
+		return cached;
+	}
+
+	static string_view json_object(string_view doc, string_view key) {
+		const size_t pos = doc.find(key);
+		if (pos == string_view::npos) return {};
+		const size_t brace = doc.find('{', pos + key.size());
+		if (brace == string_view::npos) return {};
+		int depth = 0;
+		bool in_str = false;
+		for (size_t i = brace; i < doc.size(); ++i) {
+			const char c = doc[i];
+			if (in_str) {
+				if (c == '\\') { ++i; continue; }
+				if (c == '"') in_str = false;
+				continue;
+			}
+			if (c == '"') in_str = true;
+			else if (c == '{') ++depth;
+			else if (c == '}') {
+				if (--depth == 0) return doc.substr(brace, i - brace + 1);
+			}
+		}
+		return {};
+	}
+
+	static string json_str(string_view doc, string_view key) {
+		const size_t pos = doc.find(key);
+		if (pos == string_view::npos) return {};
+		size_t i = pos + key.size();
+		while (i < doc.size() and (doc[i] == ' ' or doc[i] == '\t' or doc[i] == '\n' or doc[i] == '\r')) ++i;
+		if (i >= doc.size() or doc[i] != '"') return {};
+		++i;
+		string out;
+		while (i < doc.size()) {
+			const char c = doc[i++];
+			if (c == '\\' and i < doc.size()) {
+				out.push_back(doc[i++]);
+			} else if (c == '"') {
+				return out;
+			} else {
+				out.push_back(c);
+			}
+		}
+		return {};
+	}
+
+	static std::optional<double> json_num(string_view doc, string_view key) {
+		const size_t pos = doc.find(key);
+		if (pos == string_view::npos) return std::nullopt;
+		size_t i = pos + key.size();
+		while (i < doc.size() and (doc[i] == ' ' or doc[i] == '\t' or doc[i] == '\n' or doc[i] == '\r')) ++i;
+		if (i >= doc.size() or doc.substr(i).starts_with("null")) return std::nullopt;
+		string tmp(doc.substr(i, 32));
+		char* end = nullptr;
+		const double val = std::strtod(tmp.c_str(), &end);
+		if (end == tmp.c_str()) return std::nullopt;
+		return val;
+	}
+
+	static string soc_name() {
+		const auto& doc = snapshot();
+		if (doc.empty()) return {};
+		string soc = json_str(doc, "\"soc\":");
+		if (soc.empty()) soc = json_str(json_object(doc, "\"cpu\":"), "\"name\":");
+		return soc;
+	}
+
+	static vector<thermal_zone> thermal_zones() {
+		vector<thermal_zone> out;
+		const auto& doc = snapshot();
+		if (doc.empty()) return out;
+		const string_view thermal = json_object(doc, "\"thermal\":");
+		const size_t zpos = thermal.find("\"zones\":");
+		if (zpos == string_view::npos) return out;
+		const size_t start = thermal.find('[', zpos);
+		if (start == string_view::npos) return out;
+		size_t cur = start + 1;
+		while (cur < thermal.size()) {
+			const size_t ob = thermal.find('{', cur);
+			const size_t cb_arr = thermal.find(']', cur);
+			if (ob == string_view::npos or (cb_arr != string_view::npos and cb_arr < ob)) break;
+			const size_t eb = thermal.find('}', ob);
+			if (eb == string_view::npos) break;
+			const string_view entry = thermal.substr(ob, eb - ob + 1);
+			const string t = json_str(entry, "\"type\":");
+			const auto temp = json_num(entry, "\"temp\":");
+			if (not t.empty() and temp.has_value()) {
+				out.push_back({t, *temp});
+			}
+			cur = eb + 1;
+		}
+		return out;
+	}
+
+	static bat_info read_battery() {
+		bat_info out;
+		const auto& doc = snapshot();
+		if (doc.empty()) return out;
+		const string_view b = json_object(doc, "\"battery\":");
+		if (b.empty()) return out;
+		if (const auto lvl = json_num(b, "\"level\":"); lvl.has_value())
+			out.percent = static_cast<int>(std::round(*lvl));
+		if (const auto w = json_num(b, "\"watts\":"); w.has_value())
+			out.watts = static_cast<float>(std::abs(*w));
+		if (const auto ct = json_num(b, "\"chargeTime\":"); ct.has_value())
+			out.seconds = static_cast<long>(*ct);
+		const string st = str_to_lower(json_str(b, "\"status\":"));
+		if (st.contains("charg")) out.status = "charging";
+		else if (st.contains("plug")) out.status = "full";
+		else if (not st.empty()) out.status = "discharging";
+		return out;
+	}
+
+	static vector<net_iface> net_ifaces() {
+		vector<net_iface> out;
+		const auto& doc = snapshot();
+		if (doc.empty()) return out;
+		const string_view net = json_object(doc, "\"network\":");
+		const size_t ipos = net.find("\"interfaces\":");
+		if (ipos == string_view::npos) return out;
+		const size_t start = net.find('[', ipos);
+		if (start == string_view::npos) return out;
+		size_t cur = start + 1;
+		while (cur < net.size()) {
+			const size_t ob = net.find('{', cur);
+			const size_t cb_arr = net.find(']', cur);
+			if (ob == string_view::npos or (cb_arr != string_view::npos and cb_arr < ob)) break;
+			const size_t eb = net.find('}', ob);
+			if (eb == string_view::npos) break;
+			const string_view entry = net.substr(ob, eb - ob + 1);
+			const string name = json_str(entry, "\"name\":");
+			if (not name.empty()) {
+				const uint64_t rx = static_cast<uint64_t>(json_num(entry, "\"rxBytes\":").value_or(0.0));
+				const uint64_t tx = static_cast<uint64_t>(json_num(entry, "\"txBytes\":").value_or(0.0));
+				const bool up = json_str(entry, "\"state\":") == "up";
+				out.push_back({name, rx, tx, up});
+			}
+			cur = eb + 1;
+		}
+		return out;
+	}
+
+	static gpu_sample read_gpu() {
+		gpu_sample out;
+		const auto& doc = snapshot();
+		if (not doc.empty()) {
+			const string_view g = json_object(doc, "\"gpu\":");
+			if (not g.empty()) {
+				out.model = json_str(g, "\"model\":");
+				out.busy = json_num(g, "\"busy\":");
+				if (const auto f = json_num(g, "\"freqMHz\":"); f.has_value() and *f > 0)
+					out.freq_mhz = static_cast<unsigned int>(*f);
+				out.temp = json_num(g, "\"temp\":");
+			}
+		}
+		if (out.model.empty()) {
+			string m = readfile("/sys/class/kgsl/kgsl-3d0/gpu_model");
+			if (not m.empty()) out.model = trim(m);
+		}
+		if (not out.temp.has_value()) {
+			for (const auto& z : thermal_zones()) {
+				const string zl = str_to_lower(z.type);
+				if (zl.contains("gpu") or zl.contains("kgsl")) {
+					out.temp = z.temp;
+					break;
+				}
+			}
+		}
+		return out;
+	}
+}
+
 }
 
 namespace Cpu {
@@ -317,6 +540,15 @@ namespace Gpu {
 		uint32_t device_count = 0;
 		vector<device_paths> devices;
 	}
+
+	//? Bellatrix Android GPU backend (Adreno/Mali via /run/user/0/bellatrix/sysinfo.json
+	//? and kgsl sysfs; zero external library / dlopen dependency).
+	namespace BellatrixGpu {
+		bool initialized = false;
+		bool init();
+		template <bool is_init> bool collect(gpu_info* gpus_slice);
+		uint32_t device_count = 0;
+	}
 }
 
 #endif // GPU_SUPPORT
@@ -405,6 +637,8 @@ namespace Shared {
 			Gpu::Intel::init();
 		}
 
+		Gpu::BellatrixGpu::init();
+
 		if (not Gpu::gpu_names.empty()) {
 			for (auto const& [key, _] : Gpu::gpus[0].gpu_percent)
 				Cpu::available_fields.push_back(key);
@@ -458,6 +692,8 @@ namespace Cpu {
 	};
 
 	string get_cpuName() {
+		if (string soc = Bellatrix::soc_name(); not soc.empty())
+			return trim_name(soc);
 		string name;
 		ifstream cpuinfo(Shared::procPath / "cpuinfo");
 		if (cpuinfo.good()) {
@@ -605,9 +841,17 @@ namespace Cpu {
 			});
 		}
 
+		if (found_sensors.empty()) {
+			for (const auto& z : Bellatrix::thermal_zones()) {
+				const string sensor_name = "bellatrix:" + z.type;
+				found_sensors[sensor_name] = Sensor { fs::path{}, static_cast<long long>(std::round(z.temp)), 95 };
+			}
+		}
+
 		if (cpu_sensor.empty() and not found_sensors.empty()) {
 			for (const auto& [name, sensor] : found_sensors) {
-				if (str_to_lower(name).contains("cpu") or str_to_lower(name).contains("k10temp")) {
+				const string lname = str_to_lower(name);
+				if (lname.contains("cpu") or lname.contains("k10temp") or lname.contains("soc") or lname.contains("tsens") or lname.contains("ap")) {
 					cpu_sensor = name;
 					break;
 				}
@@ -626,7 +870,16 @@ namespace Cpu {
 
 		const auto& cpu_sensor = (not Config::getS("cpu_sensor").empty() and found_sensors.contains(Config::getS("cpu_sensor")) ? Config::getS("cpu_sensor") : Cpu::cpu_sensor);
 
-		found_sensors.at(cpu_sensor).temp = stol(readfile(found_sensors.at(cpu_sensor).path, "0")) / 1000;
+		if (found_sensors.at(cpu_sensor).path.empty()) {
+			const auto zones = Bellatrix::thermal_zones();
+			for (const auto& z : zones) {
+				const string sname = "bellatrix:" + z.type;
+				if (found_sensors.contains(sname))
+					found_sensors.at(sname).temp = static_cast<long long>(std::round(z.temp));
+			}
+		} else {
+			found_sensors.at(cpu_sensor).temp = stol(readfile(found_sensors.at(cpu_sensor).path, "0")) / 1000;
+		}
 		current_cpu.temp.at(0).push_back(found_sensors.at(cpu_sensor).temp);
 		current_cpu.temp_max = found_sensors.at(cpu_sensor).crit;
 		if (current_cpu.temp.at(0).size() > 20) current_cpu.temp.at(0).pop_front();
@@ -899,6 +1152,8 @@ namespace Cpu {
 				batteries.clear();
 			}
 			if (batteries.empty()) {
+				const auto b = Bellatrix::read_battery();
+				if (b.percent >= 0) return {b.percent, b.watts, b.seconds, b.status};
 				has_battery = false;
 				return {0, 0, 0, ""};
 			}
@@ -2211,6 +2466,62 @@ namespace Gpu {
 		template bool collect<1>(gpu_info*);
 	}
 
+	namespace BellatrixGpu {
+		bool init() {
+			if (initialized) return false;
+			if (Nvml::device_count + Rsmi::device_count + Asysfs::device_count + Intel::device_count > 0) return false;
+			const auto sample = Bellatrix::read_gpu();
+			if (sample.model.empty() and not sample.busy.has_value() and not sample.freq_mhz.has_value() and not sample.temp.has_value())
+				return false;
+			initialized = true;
+			const size_t offset = Nvml::device_count + Rsmi::device_count + Asysfs::device_count + Intel::device_count;
+			device_count = 1;
+			gpus.resize(offset + device_count);
+			gpu_names.resize(offset + device_count);
+			gpu_names[offset] = sample.model.empty() ? "Android GPU" : sample.model;
+			auto& gpu = gpus[offset];
+			gpu.supported_functions = {
+				.gpu_utilization = sample.busy.has_value(),
+				.mem_utilization = false,
+				.gpu_clock = sample.freq_mhz.has_value(),
+				.mem_clock = false,
+				.pwr_usage = false,
+				.pwr_state = false,
+				.temp_info = sample.temp.has_value(),
+				.mem_total = false,
+				.mem_used = false,
+				.pcie_txrx = false,
+				.encoder_utilization = false,
+				.decoder_utilization = false,
+			};
+			BellatrixGpu::collect<1>(gpus.data() + offset);
+			return true;
+		}
+
+		template <bool is_init>
+		bool collect(gpu_info* gpus_slice) {
+			if (device_count == 0 or gpus_slice == nullptr) return false;
+			const auto sample = Bellatrix::read_gpu();
+			auto& gpu = gpus_slice[0];
+			if (sample.busy.has_value()) {
+				gpu.supported_functions.gpu_utilization = true;
+				gpu.gpu_percent.at("gpu-totals").push_back(std::clamp(static_cast<long long>(std::round(*sample.busy)), 0LL, 100LL));
+			}
+			if (sample.freq_mhz.has_value()) {
+				gpu.supported_functions.gpu_clock = true;
+				gpu.gpu_clock_speed = *sample.freq_mhz;
+			}
+			if (sample.temp.has_value()) {
+				gpu.supported_functions.temp_info = true;
+				gpu.temp.push_back(static_cast<long long>(std::round(*sample.temp)));
+			}
+			return true;
+		}
+
+		template bool collect<0>(gpu_info*);
+		template bool collect<1>(gpu_info*);
+	}
+
 	//? Collect data from GPU-specific libraries
 	auto collect(bool no_update) -> vector<gpu_info>& {
 		if (Runner::stopping or (no_update and not gpus.empty())) return gpus;
@@ -2222,6 +2533,9 @@ namespace Gpu {
 		Rsmi::collect<0>(gpus.data() + Nvml::device_count); // size = Rsmi::device_count
 		Asysfs::collect<0>(gpus.data() + Nvml::device_count + Rsmi::device_count); // size = Asysfs::device_count
 		Intel::collect<0>(gpus.data() + Nvml::device_count + Rsmi::device_count + Asysfs::device_count); // size = Intel::device_count
+		BellatrixGpu::collect<0>(gpus.data() + Nvml::device_count + Rsmi::device_count + Asysfs::device_count + Intel::device_count);
+
+		if (gpus.empty()) return gpus;
 
 		//* Calculate average usage
 		long long avg = 0;
@@ -2971,6 +3285,16 @@ namespace Net {
 				} //else, ignoring family==AF_PACKET (see man 3 getifaddrs) which is the first one in the `for` loop.
 			}
 
+			//? Supplement interfaces & counters from Bellatrix TrafficStats snapshot when
+			//? getifaddrs() or /sys/class/net returns nothing under Android SELinux.
+			const auto bell_ifaces = Bellatrix::net_ifaces();
+			for (const auto& bi : bell_ifaces) {
+				if (not v_contains(interfaces, bi.name)) {
+					interfaces.push_back(bi.name);
+					net[bi.name].connected = bi.up;
+				}
+			}
+
 			//? Get total received and transmitted bytes + device address if no ip was found
 			for (const auto& iface : interfaces) {
 				auto& netif = net.at(iface);
@@ -2986,6 +3310,14 @@ namespace Net {
 					try { val = stoull(readfile(sys_file, "0")); }
 					catch (const std::invalid_argument&) {}
 					catch (const std::out_of_range&) {}
+					if (val == 0) {
+						for (const auto& bi : bell_ifaces) {
+							if (bi.name == iface) {
+								val = (dir == "download") ? bi.rx_bytes : bi.tx_bytes;
+								break;
+							}
+						}
+					}
 
 					//? Update speed, total and top values
 					if (val < saved_stat.last) {

@@ -1,0 +1,64 @@
+name: Build Bellatrix ARM64 btop
+
+permissions:
+  contents: write
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+
+concurrency:
+  group: bellatrix-arm64-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-arm64:
+    name: Build static aarch64 btop (Bellatrix)
+    runs-on: ubuntu-latest
+    env:
+      TOOLCHAIN: aarch64-unknown-linux-musl
+      RELEASE: "20260823"
+      CXX: /opt/x-tools/aarch64-unknown-linux-musl/bin/aarch64-unknown-linux-musl-g++
+      STATIC: "true"
+      STRIP: "true"
+      GPU_SUPPORT: "true"
+      VERBOSE: "true"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install aarch64 musl cross toolchain
+        run: |
+          wget -q -P /tmp https://github.com/cross-tools/musl-cross/releases/download/${RELEASE}/${TOOLCHAIN}.tar.xz
+          wget -q -P /tmp https://github.com/cross-tools/musl-cross/releases/download/${RELEASE}/${TOOLCHAIN}.tar.xz.sha256
+          echo "$(cat /tmp/${TOOLCHAIN}.tar.xz.sha256) /tmp/${TOOLCHAIN}.tar.xz" | sha256sum --check --status
+          mkdir -p /opt/x-tools/
+          tar -xf /tmp/${TOOLCHAIN}.tar.xz -C /opt/x-tools
+
+      - name: Build static ARM64 btop
+        run: make STATIC=true STRIP=true GPU_SUPPORT=true VERBOSE=true
+
+      - name: Package binary
+        run: |
+          mkdir -p dist
+          cp bin/btop dist/btop-bellatrix-aarch64
+          sha256sum dist/btop-bellatrix-aarch64 > dist/btop-bellatrix-aarch64.sha256
+          ls -lh dist/
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: btop-bellatrix-aarch64-static
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: btop (Bellatrix) ${{ github.ref_name }}
+          files: dist/*
+          generate_release_notes: true
