@@ -21,9 +21,11 @@ jobs:
       TOOLCHAIN: aarch64-unknown-linux-musl
       RELEASE: "20260823"
       CXX: /opt/x-tools/aarch64-unknown-linux-musl/bin/aarch64-unknown-linux-musl-g++
+      CC: /opt/x-tools/aarch64-unknown-linux-musl/bin/aarch64-unknown-linux-musl-gcc
       STATIC: "true"
       STRIP: "true"
       GPU_SUPPORT: "true"
+      INTEL_GPU_SUPPORT: "true"
       VERBOSE: "true"
     steps:
       - name: Checkout repository
@@ -38,7 +40,7 @@ jobs:
           tar -xf /tmp/${TOOLCHAIN}.tar.xz -C /opt/x-tools
 
       - name: Build static ARM64 btop
-        run: make STATIC=true STRIP=true GPU_SUPPORT=true VERBOSE=true
+        run: make STATIC=true STRIP=true GPU_SUPPORT=true INTEL_GPU_SUPPORT=true VERBOSE=true
 
       - name: Package binary
         run: |
